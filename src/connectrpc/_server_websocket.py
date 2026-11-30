@@ -50,8 +50,8 @@ _SUBPROTOCOL_CODECS = {
 }
 
 # A client must not send these keys in its Leading-Metadata message. They
-# are the Fetch standard's forbidden request headers, the default
-# infrastructure deny list, and the names this protocol controls.
+# are the Fetch standard's forbidden request headers and the names this
+# protocol controls.
 _RESERVED_METADATA_KEYS = frozenset(
     {
         "accept-charset",
@@ -78,13 +78,11 @@ _RESERVED_METADATA_KEYS = frozenset(
         "x-http-method",
         "x-http-method-override",
         "x-method-override",
-        "forwarded",
-        "x-real-ip",
         "content-type",
         "content-encoding",
     }
 )
-_RESERVED_METADATA_PREFIXES = ("connect-", "proxy-", "sec-", "x-forwarded-")
+_RESERVED_METADATA_PREFIXES = ("connect-", "proxy-", "sec-")
 
 # The handshake's own headers never become effective headers.
 _STRIPPED_REQUEST_HEADERS = ("connection", "upgrade")
@@ -93,6 +91,11 @@ _STRIPPED_REQUEST_HEADER_PREFIXES = ("sec-websocket-", "connect-")
 _FIELD_NAME_RE = re_compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 # A field value holds visible ASCII characters, spaces, and tabs.
 _INVALID_FIELD_VALUE_RE = re_compile(r"[^\t\x20-\x7e]")
+# An origin has the form scheme://host[:port], in ASCII.
+_ORIGIN_RE = re_compile(r"[0-9A-Za-z+\-.:\[\]_]+://[0-9A-Za-z+\-.:\[\]_]+")
+
+# An error names at most this many keys of a Leading-Metadata message.
+_MAX_REFUSED_KEYS = 10
 
 
 @dataclass
@@ -154,6 +157,7 @@ async def upgrade_websocket(
     codecs: Iterable[str],
     read_max_bytes: int | None,
     allowed_origins: Collection[str] = (),
+    allowed_headers: Container[str] = (),
     server_timeout: float | None = None,
 ) -> WebSocketStream | None:
     """Establish a Connect-over-WebSocket stream and adapt it to HTTP.
@@ -188,10 +192,15 @@ async def upgrade_websocket(
     for name_bytes, value_bytes in scope.get("headers", ()):
         headers.setdefault(name_bytes.decode().lower(), []).append(value_bytes.decode())
 
-    origin = headers.get("origin", (None,))[0]
+    origins = headers.get("origin", (None,))
+    origin = origins[0]
     if (
         origin is not None
-        and not _origin_allowed(origin, allowed_origins)
+        and not (
+            len(origins) == 1
+            and is_origin(origin)
+            and origin.lower() in allowed_origins
+        )
         and not _same_origin(origin, headers.get("host", (None,))[0])
     ):
         # A cross-origin handshake must be rejected before the upgrade so no
@@ -301,7 +310,7 @@ async def upgrade_websocket(
         )
         return None
     try:
-        metadata = _parse_leading_metadata(metadata_payload, headers)
+        metadata = _parse_leading_metadata(metadata_payload, allowed_headers)
     except (TypeError, ValueError) as e:
         await _fail_rpc(
             send, ConnectError(Code.INTERNAL, str(e)), _CLOSE_PROTOCOL_ERROR
@@ -314,6 +323,8 @@ async def upgrade_websocket(
         name for name in headers if name.startswith(_STRIPPED_REQUEST_HEADER_PREFIXES)
     ]:
         del headers[name]
+    # The handshake headers are keyed by lower-case name, so a key of the
+    # Leading-Metadata message replaces every header of that name.
     headers.update(metadata)
     headers["content-type"] = [f"application/{codec_name}"]
     if deadline is not None:
@@ -353,24 +364,14 @@ async def upgrade_websocket(
     )
 
 
-def _origin_allowed(origin: str, patterns: Collection[str]) -> bool:
-    """Match the Origin's host and port against lowercase allowed patterns.
+def is_origin(value: str) -> bool:
+    """Whether the value is an origin with a scheme, such as https://example.com."""
+    return _ORIGIN_RE.fullmatch(value) is not None
 
-    Like the same-origin check, the comparison ignores the scheme and does
-    not normalize default ports.
-    """
-    if "*" in patterns:
-        # Covers even an opaque "null" origin, which never parses as a host.
-        return True
-    _, sep, authority = origin.partition("://")
-    if not sep:
-        return False
-    authority = authority.lower()
-    return any(
-        authority == pattern
-        or (pattern.startswith("*") and authority.endswith(pattern[1:]))
-        for pattern in patterns
-    )
+
+def allowed_header_names(names: Iterable[str]) -> frozenset[str]:
+    """Lower-case the names, dropping any that is not a valid HTTP field name."""
+    return frozenset(name.lower() for name in names if _FIELD_NAME_RE.fullmatch(name))
 
 
 def _same_origin(origin: str, host: str | None) -> bool:
@@ -429,9 +430,13 @@ async def _fail_rpc(
 
 
 def _parse_leading_metadata(
-    payload: str, handshake_headers: Container[str]
+    payload: str, allowed_headers: Container[str]
 ) -> dict[str, list[str]]:
-    """Validate a Leading-Metadata payload, returning its headers."""
+    """Validate a Leading-Metadata payload, returning its headers.
+
+    A key that is not in allowed_headers is an error, reported after any
+    other error in the payload.
+    """
     try:
         parsed = json.loads(payload)
     except RecursionError:
@@ -467,15 +472,23 @@ def _parse_leading_metadata(
         ):
             msg = f"metadata key '{key}' is reserved"
             raise ValueError(msg)
-        if key in handshake_headers:
-            msg = f"metadata key '{key}' matches a header of the handshake request"
-            raise ValueError(msg)
         if not key.endswith("-bin"):
             for value in values:
                 if _INVALID_FIELD_VALUE_RE.search(value):
                     msg = f"metadata key '{key}' has a value that is not a valid HTTP field value"
                     raise ValueError(msg)
         metadata[key] = [value.strip(" \t") for value in values]
+    refused = [key for key in metadata if key not in allowed_headers]
+    if refused:
+        names = ", ".join(f"'{key}'" for key in refused[:_MAX_REFUSED_KEYS])
+        if len(refused) > _MAX_REFUSED_KEYS:
+            names += f" and {len(refused) - _MAX_REFUSED_KEYS} more"
+        msg = (
+            f"metadata key {names} is not on the server's allow list"
+            if len(refused) == 1
+            else f"metadata keys {names} are not on the server's allow list"
+        )
+        raise ValueError(msg)
     return metadata
 
 

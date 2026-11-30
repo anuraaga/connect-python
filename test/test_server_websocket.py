@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -15,7 +16,7 @@ from .connectrpc.example.haberdasher_connect import (
 from .connectrpc.example.haberdasher_pb import Hat, Size
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterable
 
     from asgiref.typing import ASGIReceiveCallable, ASGISendCallable, WebSocketScope
 
@@ -98,20 +99,23 @@ def _rpc_messages() -> list[dict[str, Any]]:
         (None, (), True),
         ("https://example.com", (), True),
         ("https://evil.example.org", (), False),
-        ("https://app.example.org", ("app.example.org",), True),
-        # The comparison ignores scheme and case, but the port must match
+        ("https://app.example.org", ("https://app.example.org",), True),
+        # The comparison ignores case, but the scheme and the port must match
         # exactly as written.
-        ("http://App.example.ORG", ("app.EXAMPLE.org",), True),
-        ("https://app.example.org:8443", ("app.example.org",), False),
-        ("https://app.example.org:8443", ("app.example.org:8443",), True),
-        ("https://sub.app.example.org", ("*.example.org",), True),
-        # A domain wildcard does not match the apex domain itself.
-        ("https://example.org", ("*.example.org",), False),
-        ("https://anything.example.net", ("*",), True),
-        ("null", ("*",), True),
-        ("null", ("example.org",), False),
-        ("https://[2001:db8::1]:8443", ("[2001:db8::1]:8443",), True),
-        ("https://app.example.org", ("other.example.org",), False),
+        ("HTTPS://App.example.ORG", ("https://app.EXAMPLE.org",), True),
+        ("http://app.example.org", ("https://app.example.org",), False),
+        ("https://app.example.org:8443", ("https://app.example.org",), False),
+        ("https://app.example.org:8443", ("https://app.example.org:8443",), True),
+        ("https://app.example.org", ("https://app.example.org:443",), False),
+        ("https://\u212aelvin.example.org", ("https://kelvin.example.org",), False),
+        ("null", ("https://example.org",), False),
+        ("https://[2001:db8::1]:8443", ("https://[2001:db8::1]:8443",), True),
+        ("https://app.example.org", ("https://other.example.org",), False),
+        (
+            "https://app.example.org",
+            ("https://other.example.org", "https://app.example.org"),
+            True,
+        ),
     ],
 )
 @pytest.mark.anyio
@@ -153,17 +157,43 @@ async def test_websocket_origin_check(
         ]
 
 
+@pytest.mark.anyio
+async def test_websocket_origin_check_repeated_origin() -> None:
+    # An entry does not match if the Origin header is repeated.
+    app = HaberdasherASGIApplication(
+        _FixedHaberdasher(),
+        protocols=_PROTOCOLS,
+        websocket_allowed_origins=("https://app.example.org",),
+    )
+    scope = _scope("https://app.example.org")
+    scope["headers"].append((b"origin", b"https://app.example.org"))
+    connection = _Connection(_rpc_messages())
+
+    await app(
+        cast("WebSocketScope", scope),
+        cast("ASGIReceiveCallable", connection.receive),
+        cast("ASGISendCallable", connection.send),
+    )
+
+    assert connection.sent[0]["status"] == 403
+
+
 @pytest.mark.parametrize(
     "pattern",
     [
-        "foo.*.com",
-        "*x.example.com",
-        "example.*",
-        # A copied CORS origin with a scheme would never match the compared
-        # authority, so it is rejected rather than silently refusing every
-        # handshake.
-        "https://app.example.com",
+        # An entry that is not an origin with its scheme would never match,
+        # so it is rejected rather than silently refusing every handshake.
+        "app.example.com",
+        "app.example.com:8443",
+        "*.example.com",
+        "*",
+        "null",
+        "",
         "app.example.com/",
+        "https://app.example.com/",
+        "https://*.example.com",
+        "https://\u212aelvin.example.com",
+        "https://",
     ],
 )
 def test_invalid_allowed_origin_pattern(pattern: str) -> None:
@@ -179,11 +209,15 @@ async def _run(
     scope: dict[str, Any],
     connection: _Connection,
     service: _FixedHaberdasher | None = None,
+    *,
+    allowed_headers: Iterable[str] = (),
 ) -> tuple[_FixedHaberdasher, list[Any]]:
     """Run one connection, returning the service and what the server sent."""
     if service is None:
         service = _FixedHaberdasher()
-    app = HaberdasherASGIApplication(service, protocols=_PROTOCOLS)
+    app = HaberdasherASGIApplication(
+        service, protocols=_PROTOCOLS, websocket_allowed_headers=allowed_headers
+    )
     with anyio.fail_after(5):
         await app(
             cast("WebSocketScope", scope),
@@ -271,7 +305,9 @@ async def test_websocket_accepts_tab_in_metadata() -> None:
     messages = _rpc_messages()
     messages[1] = {"type": "websocket.receive", "text": 'M[["x-custom", "a\\tb c"]]'}
 
-    service, sent = await _run(_scope(), _Connection(messages, hang=True))
+    service, sent = await _run(
+        _scope(), _Connection(messages, hang=True), allowed_headers=("x-custom",)
+    )
 
     assert sent == ["M[]", 'B{"size":10,"color":"blue"}', "S{}", 1000]
     assert service.protocols == [ProtocolType.CONNECT_WEBSOCKET]
@@ -285,7 +321,7 @@ async def test_allowed_origins_accepts_generator() -> None:
     app = HaberdasherASGIApplication(
         service,
         protocols=_PROTOCOLS,
-        websocket_allowed_origins=(p for p in ["app.example.org"]),
+        websocket_allowed_origins=(p for p in ["https://app.example.org"]),
     )
     connection = _Connection(_rpc_messages(), hang=True)
 
@@ -449,7 +485,11 @@ async def test_websocket_trims_metadata_whitespace() -> None:
         ) -> Hat:
             return Hat(size=request.inches, color=ctx.request_headers["x-custom"])
 
-    app = HaberdasherASGIApplication(EchoingHaberdasher(), protocols=_PROTOCOLS)
+    app = HaberdasherASGIApplication(
+        EchoingHaberdasher(),
+        protocols=_PROTOCOLS,
+        websocket_allowed_headers=("x-custom",),
+    )
     messages = _rpc_messages()
     messages[1] = {
         "type": "websocket.receive",
@@ -582,28 +622,122 @@ async def test_websocket_reserved_response_trailer_fails_rpc() -> None:
     ]
 
 
-@pytest.mark.anyio
-async def test_websocket_rejects_metadata_matching_handshake_header() -> None:
-    # Handshake header names are case-insensitive.
-    scope = _scope()
-    scope["headers"].append((b"X-Custom", b"from-handshake"))
-    messages = _rpc_messages()
-    messages[1] = {
-        "type": "websocket.receive",
-        "text": 'M[["x-custom", "from-metadata"]]',
-    }
+_ELEVEN_KEYS = [f"x-{i}" for i in range(11)]
+_FIRST_TEN = ", ".join(f"'{key}'" for key in _ELEVEN_KEYS[:10])
 
-    service, sent = await _run(scope, _Connection(messages))
 
-    assert sent == [
-        "M[]",
+@pytest.mark.parametrize(
+    ("allowed_headers", "keys", "message"),
+    [
+        ((), ["x-custom"], "key 'x-custom' is not on the server's allow list"),
+        # The refused keys are named in the order of the message.
         (
-            'S{"error": {"code": "internal", "message": "metadata key '
-            "'x-custom' matches a header of the handshake request\"}}"
+            ("x-b",),
+            ["x-c", "x-b", "x-a"],
+            "keys 'x-c', 'x-a' are not on the server's allow list",
         ),
-        1002,
-    ]
+        (
+            (),
+            _ELEVEN_KEYS[:10],
+            f"keys {_FIRST_TEN} are not on the server's allow list",
+        ),
+        (
+            (),
+            _ELEVEN_KEYS,
+            f"keys {_FIRST_TEN} and 1 more are not on the server's allow list",
+        ),
+        # A reserved key stays reserved, and is reported first.
+        (("cookie",), ["cookie"], "key 'cookie' is reserved"),
+        ((), ["x-custom", "cookie"], "key 'cookie' is reserved"),
+        # A key must be lower-case even if its name is listed.
+        (("x-custom",), ["X-Custom"], "key 'X-Custom' is not lower-case"),
+        (
+            (),
+            ["forwarded", "x-forwarded-for", "x-real-ip"],
+            (
+                "keys 'forwarded', 'x-forwarded-for', 'x-real-ip' are not on "
+                "the server's allow list"
+            ),
+        ),
+        # An entry is one exact name, and one that is not a valid name is
+        # dropped.
+        (
+            ("x-*", "x-custom", "", "x custom", "x-\u212aelvin"),
+            ["x-custom-bin", "x-kelvin"],
+            "keys 'x-custom-bin', 'x-kelvin' are not on the server's allow list",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_websocket_rejects_metadata_not_on_allow_list(
+    allowed_headers: tuple[str, ...], keys: list[str], message: str
+) -> None:
+    messages = _rpc_messages()
+    metadata = json.dumps([[key, "a"] for key in keys])
+    messages[1] = {"type": "websocket.receive", "text": f"M{metadata}"}
+
+    service, sent = await _run(
+        _scope(), _Connection(messages), allowed_headers=allowed_headers
+    )
+
+    error = {"code": "internal", "message": f"metadata {message}"}
+    assert sent == ["M[]", "S" + json.dumps({"error": error}), 1002]
     assert service.protocols == []
+
+
+@pytest.mark.parametrize(
+    ("allowed_headers", "handshake", "metadata", "effective"),
+    [
+        (("X-Custom",), [], [["x-custom", "a", "b"]], {"x-custom": ["a", "b"]}),
+        # The values of the message replace the handshake's, in any spelling.
+        (
+            ("x-custom",),
+            [(b"X-Custom", b"h1"), (b"x-custom", b"h2")],
+            [["x-custom", "m1", "m2"]],
+            {"x-custom": ["m1", "m2"]},
+        ),
+        # The allow list does not apply to the headers of the handshake.
+        (
+            ("x-custom",),
+            [(b"x-other", b"h1"), (b"x-custom", b"h2")],
+            [],
+            {"x-other": ["h1"], "x-custom": ["h2"]},
+        ),
+        (
+            ("forwarded", "x-forwarded-for", "x-real-ip"),
+            [(b"x-forwarded-for", b"h1")],
+            [["forwarded", "for=m1"], ["x-forwarded-for", "m2"], ["x-real-ip", "m3"]],
+            {"forwarded": ["for=m1"], "x-forwarded-for": ["m2"], "x-real-ip": ["m3"]},
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_websocket_uses_metadata_on_allow_list(
+    allowed_headers: tuple[str, ...],
+    handshake: list[tuple[bytes, bytes]],
+    metadata: list[list[str]],
+    effective: dict[str, list[str]],
+) -> None:
+    class EchoingHaberdasher(_FixedHaberdasher):
+        async def make_hat(
+            self, request: Size, ctx: RequestContext[Size, Hat], /
+        ) -> Hat:
+            headers = {key: ctx.request_headers.getall(key) for key in effective}
+            return Hat(size=request.inches, color=json.dumps(headers))
+
+    scope = _scope()
+    scope["headers"] += handshake
+    messages = _rpc_messages()
+    messages[1] = {"type": "websocket.receive", "text": f"M{json.dumps(metadata)}"}
+
+    _, sent = await _run(
+        scope,
+        _Connection(messages, hang=True),
+        EchoingHaberdasher(),
+        allowed_headers=allowed_headers,
+    )
+
+    assert json.loads(sent[1][1:]) == {"size": 10, "color": json.dumps(effective)}
 
 
 class _CatchingHaberdasher(_FixedHaberdasher):

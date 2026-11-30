@@ -52,6 +52,8 @@ from ._server_shared import (
 )
 from ._server_websocket import (
     WebSocketStream,
+    allowed_header_names,
+    is_origin,
     reject_websocket,
     remove_reserved_response_metadata,
     upgrade_websocket,
@@ -302,6 +304,7 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
         protocols: Iterable[ProtocolType] | None = None,
         timeout: float | None = None,
         websocket_allowed_origins: Iterable[str] = (),
+        websocket_allowed_headers: Iterable[str] = (),
     ) -> None: ...
 
     @overload
@@ -321,6 +324,7 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
         protocols: Iterable[ProtocolType] | None = None,
         timeout: float | None = None,
         websocket_allowed_origins: Iterable[str] = (),
+        websocket_allowed_headers: Iterable[str] = (),
     ) -> None: ...
 
     def __init__(
@@ -336,6 +340,7 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
         protocols: Iterable[ProtocolType] | None = None,
         timeout: float | None = None,
         websocket_allowed_origins: Iterable[str] = (),
+        websocket_allowed_headers: Iterable[str] = (),
     ) -> None:
         """Initialize the ASGI application.
 
@@ -356,13 +361,23 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
             timeout: The maximum time to handle a request in seconds. A request from the
                 client with a shorter timeout uses the client's timeout. If unset,
                 requests are only limited by the client's timeout.
-            websocket_allowed_origins: Host patterns permitted to open cross-origin
-                Connect-over-WebSocket streams, matched case-insensitively against
-                the host and port of the handshake's Origin header exactly as
-                written, ignoring only the scheme: an exact value such as
-                "app.example.com" or "app.example.com:8443", a "*.example.com"
-                domain wildcard, or "*" to allow any origin. A handshake from the
-                same host as the Host header is always permitted.
+            websocket_allowed_origins: Origins permitted to open cross-origin
+                Connect-over-WebSocket streams, as in a CORS configuration: an
+                origin with its scheme, such as "https://app.example.com" or
+                "http://localhost:3000", matched case-insensitively against the
+                whole of the handshake's Origin header exactly as written, so
+                the scheme and the port count. Any other entry, including "*",
+                raises ValueError. A handshake from the same host as the Host
+                header is always permitted.
+            websocket_allowed_headers: Header names a client may send in its
+                Leading-Metadata message, the first message of a
+                Connect-over-WebSocket stream. It does not affect the headers of
+                the handshake request. Empty by default. Names are exact and
+                case-insensitive, and any other name fails the RPC. Reserved
+                names, such as "cookie" or any "connect-" name, are never
+                accepted. A listed name's values replace the handshake headers
+                of that name, so do not list a header that a proxy sets to
+                convey identity: a client could forge it.
 
         """
         super().__init__()
@@ -399,23 +414,18 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
         self._protocols = resolve_protocols(protocols)
         origin_patterns = tuple(websocket_allowed_origins)
         for pattern in origin_patterns:
-            if (
-                "/" in pattern
-                or "*" in pattern[1:]
-                or (
-                    pattern.startswith("*")
-                    and pattern != "*"
-                    and not pattern.startswith("*.")
-                )
-            ):
+            if not is_origin(pattern):
                 msg = (
-                    f"websocket_allowed_origins pattern '{pattern}' must be a "
-                    "host without a scheme, a '*.example.com' domain wildcard, "
-                    "or '*'"
+                    f"websocket_allowed_origins entry '{pattern}' must be an origin "
+                    "of the form 'scheme://host' or 'scheme://host:port', such as "
+                    "'https://example.com'"
                 )
                 raise ValueError(msg)
         self._websocket_allowed_origins = tuple(
             pattern.lower() for pattern in origin_patterns
+        )
+        self._websocket_allowed_headers = allowed_header_names(
+            websocket_allowed_headers
         )
 
     @property
@@ -455,6 +465,7 @@ class ConnectASGIApplication(ABC, Generic[_SVC]):
                 codecs=self._codecs,
                 read_max_bytes=self._read_max_bytes,
                 allowed_origins=self._websocket_allowed_origins,
+                allowed_headers=self._websocket_allowed_headers,
                 server_timeout=self._timeout,
             )
             if websocket is None:

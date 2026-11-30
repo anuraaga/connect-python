@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import re
 import signal
@@ -445,6 +446,7 @@ asgi_app = ConformanceServiceASGIApplication(
     TestService(),
     protocols=tuple(ProtocolType),
     read_max_bytes=read_max_bytes,
+    websocket_allowed_headers=json.loads(os.getenv("WEBSOCKET_ALLOWED_HEADERS", "[]")),
     compressions=(GzipCompression(), ZstdCompression(), BrotliCompression()),
     codecs=(proto_binary_codec(), proto_json_codec(_REGISTRY)),
 )
@@ -462,6 +464,7 @@ def _server_env(request: ServerCompatRequest) -> dict[str, str]:
         **os.environ,
         "PYTHONPATH": pythonpath,
         "PYTHONHOME": f"{sys.prefix}:{sys.exec_prefix}",
+        "WEBSOCKET_ALLOWED_HEADERS": json.dumps(request.websocket_allowed_headers),
     }
     if request.message_receive_limit:
         env["READ_MAX_BYTES"] = str(request.message_receive_limit)
@@ -669,6 +672,9 @@ async def serve_pyvoy(
     async def start():
         # Currently explicit env not accepted but it's safe to set it here.
         os.environ["READ_MAX_BYTES"] = str(request.message_receive_limit)
+        os.environ["WEBSOCKET_ALLOWED_HEADERS"] = json.dumps(
+            request.websocket_allowed_headers
+        )
         async with PyvoyServer(
             app,
             port=0,
